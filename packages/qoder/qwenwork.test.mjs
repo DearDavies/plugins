@@ -737,6 +737,233 @@ test("qwenwork-intl's tiers are priced, not free: a Free plan pays them from its
   }
 })
 
+test("qwenwork-intl reads the dynamic chat-modes-v2 catalog and prices it by is_free", async () => {
+  const mod = await import("./index.mjs")
+  const intl = await mod.QwenWorkIntlAuthPlugin({ client, directory: process.cwd(), worktree: process.cwd(), $: undefined, project: {} })
+  const restore = mock()
+  const catalog = [
+    { key: "qwen3.8-flash", i18n: { display_name: { en: "Standard", zh: "标准" } }, enable: true, format: "openai/chat-completions", is_vl: true },
+    { key: "qwen3.8-flash", display_name: "Qwen3.8-Flash", enable: true, format: "openai/chat-completions", is_vl: true },
+    { key: "qwen4-max", display_name: "Qwen4-Max", enable: true, format: "anthropic/messages", is_vl: true },
+    { key: "off", display_name: "Off", enable: false, format: "openai/chat-completions" },
+    { key: "unsupported", display_name: "Gemini", enable: true, format: "gemini" },
+    { key: "zero-price", display_name: "Zero", enable: true, format: "openai/chat-completions", price_factor: 0 },
+  ]
+  answer = async (url) => (url.includes("/api/desktop/chat-modes")
+    ? new Response(JSON.stringify({ schema_version: 2, catalog }), { status: 200 })
+    : new Response("{}", { status: 404 }))
+  try {
+    const cred = { type: "oauth", uid: "u1", email: "a@b.c", name: "A", machineId: "m1", access: "a", refresh: "r", expires: Date.now() + 3_600_000, deviceChat: true, deviceToken: "dt", deviceRefresh: "dtr" }
+    const ms = await intl.provider.models({ models: {} }, { auth: cred })
+    // the gateway's own list answers 404 here: the tiers it always had stay
+    expect(Object.keys(ms)).toEqual(["qwork-auto", "qwork-advanced", "qwork-ultimate", "qwen3.8-flash", "qwen4-max", "zero-price"])
+    expect(ms["qwen3.8-flash"].name).toBe("Qwen3.8-Flash")
+    expect(ms["qwen3.8-flash"].api.npm).toBe("@ai-sdk/openai-compatible")
+    expect(ms["qwen4-max"].name).toBe("Qwen4-Max")
+    expect(ms["qwen4-max"].api.npm).toBe("@ai-sdk/anthropic")
+    expect(ms["zero-price"].free).toBe(false)
+    expect(seen.some((r) => r.url.includes("/api/desktop/chat-modes"))).toBe(true)
+  } finally {
+    restore()
+  }
+})
+
+// What the two lists of the international site hold together (#3255): the
+// gateway's tiers and the desktop app's named models.
+const intlTiers = [["qwork-auto", "Standard"], ["qwork-advanced", "Pro"], ["qwork-ultimate", "Flagship"]].map(([key, display_name]) => ({ key, display_name, enable: true, is_vl: true, price_factor: 0 }))
+const intlNamed = [{ key: "qwen4-max", display_name: "Qwen4-Max", enable: true, format: "openai/chat-completions" }]
+const intlCred = () => ({ type: "oauth", uid: "u1", email: "a@b.c", name: "A", machineId: "m1", access: "a", refresh: "r", expires: Date.now() + 3_600_000, deviceChat: true, deviceToken: "dt", deviceRefresh: "dr" })
+const loadIntl = async () => (await import("./index.mjs")).QwenWorkIntlAuthPlugin({ client, directory: process.cwd(), worktree: process.cwd(), $: undefined, project: {} })
+
+test("qwenwork-intl asks a tier on the gateway's own chat and a named model on MaaS (#3255)", async () => {
+  const intl = await loadIntl()
+  const restore = mock()
+  const asked = []
+  answer = async (url, init) => {
+    if (url.includes("/model/list")) return Response.json({ qwork: intlTiers })
+    if (url.endsWith("/chat-modes")) return Response.json({ schema_version: 2, catalog: [...intlNamed, { key: "qwork-auto", display_name: "Auto", format: "openai/chat-completions" }] })
+    if (url.endsWith("/desktop-sessions")) return Response.json({ access_token: "t", session_id: "sid", base_url: "https://api1.qwenwork.ai" })
+    if (url.startsWith("https://api1.qwenwork.ai/")) { asked.push(["maas", JSON.parse(init.body).model]); return Response.json({ choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] }) }
+    if (url.includes("/agent_chat_generation")) { asked.push(["gateway", ""]); return Response.json({ code: "400", message: "no" }, { status: 400 }) }
+    return new Response("{}", { status: 404 })
+  }
+  try {
+    const ms = await intl.provider.models({ models: {} }, { auth: intlCred() })
+    expect(Object.keys(ms)).toEqual(["qwork-auto", "qwork-advanced", "qwork-ultimate", "qwen4-max"])
+    // one in both lists is the gateway's, where it was always asked
+    expect(ms["qwork-auto"].name).toBe("Standard")
+    const loader = await intl.auth.loader(async () => intlCred())
+    const chat = (model) => loader.fetch("https://gateway.qwenwork.ai/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }) })
+    for (const t of ["qwork-auto", "qwork-advanced", "qwork-ultimate"]) await (await chat(t)).text()
+    expect(new Set(asked.map((x) => x[0]))).toEqual(new Set(["gateway"]))
+    asked.length = 0
+    expect((await chat("qwen4-max")).status).toBe(200)
+    expect(asked).toEqual([["maas", "qwen4-max"]])
+  } finally {
+    restore()
+  }
+})
+
+for (const down of ["/model/list", "/chat-modes", "/"]) {
+  test(`qwenwork-intl keeps the models of a list that can't be read: ${down === "/" ? "both" : down} (#3255)`, async () => {
+    const restore = mock()
+    let out = true
+    answer = async (url) => {
+      if (out && url.includes(down)) return new Response("{}", { status: 403 })
+      if (url.includes("/model/list")) return Response.json({ qwork: intlTiers.slice(0, 2) })
+      if (url.endsWith("/chat-modes")) return Response.json({ schema_version: 2, catalog: intlNamed })
+      return new Response("{}", { status: 404 })
+    }
+    try {
+      let why
+      const ids = async (intl) => {
+        const ms = await intl.provider.models({ models: {} }, { auth: intlCred() })
+        why = ms[Symbol.for("magpie.fellBack")] ? ms[Symbol.for("magpie.fellBackWhy")] : undefined
+        return Object.keys(ms)
+      }
+      // never read: the other list alone, with the shipped tiers; neither
+      // leaves what magpie already has
+      expect(await ids(await loadIntl())).toEqual({ "/model/list": ["qwork-auto", "qwork-advanced", "qwork-ultimate", "qwen4-max"], "/chat-modes": ["qwork-auto", "qwork-advanced"], "/": [] }[down])
+      // without the named models magpie is told, and keeps the list it has;
+      // without the gateway's nothing is missing, and the named ones show
+      expect(why).toBe(down === "/chat-modes" ? "QwenWork Intl models: HTTP 403" : undefined)
+      // read before: what it listed then
+      const intl = await loadIntl()
+      out = false
+      expect(await ids(intl)).toEqual(["qwork-auto", "qwork-advanced", "qwen4-max"])
+      expect(why).toBeUndefined()
+      out = true
+      expect(await ids(intl)).toEqual(["qwork-auto", "qwork-advanced", "qwen4-max"])
+      expect(why).toBeUndefined()
+    } finally {
+      restore()
+    }
+  })
+}
+
+test("qwenwork-intl sends chats to MaaS with a session token, remints on 401 without lapsing sign-in", async () => {
+  const mod = await import("./index.mjs")
+  const intl = await mod.QwenWorkIntlAuthPlugin({ client, directory: process.cwd(), worktree: process.cwd(), $: undefined, project: {} })
+  const restore = mock()
+  let mints = 0
+  let maasCalls = 0
+  const maasHeaders = []
+  const maasModels = []
+  answer = async (url, init) => {
+    if (url.includes("/api/desktop-sessions")) {
+      mints++
+      return Response.json({ access_token: `t2-${mints}`, session_id: JSON.parse(init.body).session_id, base_url: "https://api1.qwenwork.ai", ttl_ms: 600000 })
+    }
+    if (url.startsWith("https://api1.qwenwork.ai/")) {
+      maasCalls++
+      maasHeaders.push(new Headers(init.headers))
+      maasModels.push(JSON.parse(init.body).model)
+      if (mints === 1) return Response.json({ error: "expired" }, { status: 401 })
+      return Response.json({ choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] })
+    }
+    return new Response("should not call agent_chat_generation", { status: 500 })
+  }
+  try {
+    const cred = { type: "oauth", uid: "u1", email: "a@b.c", name: "A", machineId: "m1", access: "a", refresh: "r", expires: Date.now() + 3_600_000, deviceChat: true, deviceToken: "dt", deviceRefresh: "dtr" }
+    const loader = await intl.auth.loader(async () => cred)
+    const res = await loader.fetch("https://gateway.qwenwork.ai/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }) })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ choices: [{ message: { content: "OK" } }] })
+    expect(mints).toBe(2)
+    expect(maasCalls).toBe(2)
+    expect(maasModels).toEqual(["glm-5.3", "glm-5.3"])
+    expect(maasHeaders[1].get("authorization")).toBe("Bearer t2-2")
+    expect(maasHeaders[1].get("x-session-id")).toBe(maasHeaders[0].get("x-session-id"))
+    expect(seen.some((r) => r.url.includes("agent_chat_generation"))).toBe(false)
+
+    // A persistent 401 answers kept, never marking the sign-in lapsed.
+    answer = async (url) => url.includes("/api/desktop-sessions")
+      ? Response.json({ access_token: "t2-x", session_id: crypto.randomUUID(), base_url: "https://api1.qwenwork.ai", ttl_ms: 600000 })
+      : Response.json({ error: "bad token" }, { status: 401 })
+    const res2 = await loader.fetch("https://gateway.qwenwork.ai/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }) })
+    expect(res2.status).toBe(401)
+    expect(res2.headers.get("x-magpie-sign-in")).toBe("kept")
+  } finally {
+    restore()
+  }
+})
+
+
+for (const scenario of ["models refresh", "chat refresh", "mint 401", "session reuse", "network", "invalid JSON", "quota", "context", "rate"]) {
+  test(`Intl MaaS: ${scenario}`, async () => {
+    const { QwenWorkIntlAuthPlugin } = await import("./index.mjs")
+    const intl = await QwenWorkIntlAuthPlugin({ client })
+    const cred = { ...entCred(), vpc: undefined, enterpriseHost: undefined, expires: Date.now() + (scenario.endsWith("refresh") ? -60000 : 3600000) }
+    const restore = mock()
+    let minted = 0
+    answer = async (url, init) => {
+      if (url.endsWith("/deviceToken/refresh")) return Response.json({ token: "new", refresh_token: "next", expires_in: 3600 })
+      if (url.endsWith("/chat-modes")) return Response.json({ schema_version: 2, catalog: [{ key: "m", format: "openai/chat-completions" }] })
+      if (url.endsWith("/desktop-sessions")) {
+        minted++
+        if (scenario === "network") throw new Error("offline")
+        if (scenario === "mint 401" && minted === 1) return Response.json({}, { status: 401 })
+        return Response.json({ access_token: "session", session_id: JSON.parse(init.body).session_id, base_url: "https://api1.qwenwork.ai", ttl_ms: 60000 })
+      }
+      if (scenario === "invalid JSON") return new Response("<html>")
+      if (scenario === "quota") return Response.json({ error: { code: "insufficient_quota", message: "no credits" } }, { status: 403 })
+      if (scenario === "context") return Response.json({ error: { code: "context_length_exceeded", message: "too long" } }, { status: 413 })
+      if (scenario === "rate") return Response.json({ error: { message: "rate limit" } }, { status: 429, headers: { "Retry-After": "8" } })
+      return Response.json({ choices: [] })
+    }
+    try {
+      if (scenario === "models refresh") {
+        const ms = await intl.provider.models({ models: {} }, { auth: cred })
+        expect(seen[0].url).toContain("/deviceToken/refresh")
+        expect(ms.m.api.id).toBe("m")
+        return
+      }
+      const loader = await intl.auth.loader(async () => cred)
+      const send = () => loader.fetch("https://gateway.qwenwork.ai/v1/chat/completions", { body: JSON.stringify({ model: "m", messages: [] }) })
+      const [res] = await Promise.all(scenario === "session reuse" ? [send(), send(), send()] : [send()])
+      expect(res.status).toBe(({ network: 502, "invalid JSON": 502, quota: 429, context: 400, rate: 429 })[scenario] ?? 200)
+      if (scenario === "rate") expect(res.headers.get("Retry-After")).toBe("8")
+      if (scenario === "chat refresh" || scenario === "mint 401") {
+        expect(seen.filter(x => x.url.endsWith("/deviceToken/refresh"))).toHaveLength(1)
+        expect(seen.filter(x => x.url.endsWith("/desktop-sessions")).at(-1).headers.Authorization).toBe("Bearer new")
+      }
+      if (scenario === "session reuse") {
+        await Promise.all([send(), send()])
+        expect(minted).toBe(1)
+        try {
+          setSystemTime(new Date(Date.now() + 31000))
+          await send()
+          expect(minted).toBe(2)
+        } finally { setSystemTime() }
+        cred.uid = "second"
+        await send()
+        expect(minted).toBe(3)
+      }
+    } finally { restore() }
+  })
+}
+
+test("Intl forwards image and tool content unchanged and leaves the event stream readable", async () => {
+  const { QwenWorkIntlAuthPlugin } = await import("./index.mjs")
+  const intl = await QwenWorkIntlAuthPlugin({ client })
+  const restore = mock()
+  const chat = { model: "m", stream: true, tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.invalid/test.png" } }] }] }
+  const cred = { ...entCred(), vpc: undefined, enterpriseHost: undefined }
+  const event = "data: {\"type\":\"message_stop\"}\n\n"
+  answer = async (url, init) => {
+    if (url.endsWith("/desktop-sessions")) return Response.json({ access_token: "session", session_id: "sid", base_url: "https://api1.qwenwork.ai" })
+    expect(url).toBe("https://api1.qwenwork.ai/v1/messages")
+    expect(JSON.parse(init.body)).toEqual(chat)
+    return new Response(event, { headers: { "Content-Type": "text/event-stream" } })
+  }
+  try {
+    const loader = await intl.auth.loader(async () => cred)
+    const res = await loader.fetch("https://gateway.qwenwork.ai/v1/messages", { body: JSON.stringify(chat) })
+    expect(await res.text()).toBe(event)
+  } finally { restore() }
+})
+
 // Every read of the card is the gateway's, the credit pools too: it has the
 // wallets route (401 INVALID_TOKEN without a token, 404 to a path it doesn't
 // have), while openapi.qoder.sh answers 401 to any path, which says nothing.

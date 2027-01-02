@@ -4006,15 +4006,16 @@ const QWORK_FALLBACK_LISTING = {
     { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
   ],
 }
-// The international site's catalog is three tiers and nothing else: the
-// gateway's /algo/api/v2/model/list answers its 11 scenes with only `qwork`
-// filled, holding qwork-auto / qwork-advanced / qwork-ultimate, and every
-// named id the public cloud has (flash, pro, qwen3.8-max-preview, qwen4-max,
-// deepseek-flash, glm-5.3, kimi-k3.1-pro …) answers `unknown or disabled
-// model` there. So this site must not inherit QWENWORK_MODELS: before a
-// sign-in magpie would offer models the gateway refuses. Each tier is a
-// routing pool, not a model — the upstream answer echoes the tier's own name
-// ("Pro"), never the base model behind it.
+// The international site's routing tiers. Its gateway's own list
+// (/algo/api/v2/model/list) holds these three and nothing else, and its
+// agent_chat_generation takes no other id: a named one (flash, pro,
+// qwen3.8-max-preview, qwen4-max, deepseek-flash …) answers `unknown or
+// disabled model` there, so QWENWORK_MODELS must not be inherited. Each tier
+// is a routing pool, not a model: the upstream answer echoes the tier's own
+// name ("Pro"), never the base model behind it.
+// The named models are the desktop app's, listed by chat-modes and chatted
+// with through MaaS (desktopModels, askDesktop): they are added to the tiers
+// at the sign-in, and a tier is still asked where it always was (#3255).
 // images: true is the listing's own is_vl, true on all three. The context
 // each offers (200K / 400K / 1M, 180K max_input_tokens when a request names
 // none) is left to the signed-in listing, which carries it.
@@ -4023,6 +4024,7 @@ const QWENWORK_INTL_MODELS = [
   { id: "qwork-advanced", name: "Pro", images: true },
   { id: "qwork-ultimate", name: "Flagship", images: true },
 ]
+const isTier = (id) => QWENWORK_INTL_MODELS.some((m) => m.id === id)
 const QWENWORK_RSA_KEY = `-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
 4k6Pz1EaDicBMpdpxKduSZu5OANqUq8er4GM95omAGIOPOh+Nx0spthYA2BqGz+l
@@ -4294,9 +4296,10 @@ const SITES = {
     // answers 401 INVALID_TOKEN there without a token and 404 to a path it
     // doesn't have (12-23)
     walletsPath: "/api/v1/adapter/user/wallets",
-    // the site's catalog, read off its own gateway: three tiers, and none of
-    // the public cloud's named models are accepted here
+    // before a sign-in the tiers alone: the named models are the account's
+    // own list (chat-modes)
     models: QWENWORK_INTL_MODELS,
+    maas: true,
     // all three tiers carry price_factor 0, which on this site means "no
     // per-token surcharge", not "free": a Free account pays from its credit
     // pool on every call (700 → 552 observed in one session), and nothing in
@@ -4676,6 +4679,40 @@ const makePlugin = (site) => async (input) => {
   // the job tokens a renewal gave that Qoder still listed the free view for
   const stillFree = new Set()
   const readModels = async (cred) => {
+    if (!site.maas) return readListing(cred)
+    // The gateway's own list beside the named models of the desktop app. One
+    // that can't be read says nothing about its models: the ones it listed
+    // last stay, and the shipped tiers when it never listed any.
+    const last = listings.get(listingKey(cred))
+    const [own, named] = await Promise.allSettled([readListing(cred), desktopModels(site, cred)])
+    if (own.status === "rejected" && named.status === "rejected") throw own.reason
+    for (const r of [own, named]) if (r.status === "rejected") console.warn(`qoder: ${r.reason?.message ?? r.reason}; its last list is kept`)
+    const l = own.status === "fulfilled" ? own.value : Object.assign(
+      last ? last.filter((m) => !m.maas) : site.models.map((m) => modelInfo({ key: m.id, display_name: m.name, is_vl: m.images }, site)),
+      { off: last?.off ?? new Set(), renewMissing: last?.renewMissing ?? true },
+    )
+    const have = new Set(l.map((m) => m.key))
+    const more = named.status === "fulfilled" ? named.value : (last ?? []).filter((m) => m.maas)
+    l.push(...more.filter((m) => !have.has(m.key)))
+    // No named model to go by, as after a restart: magpie, told so, keeps
+    // the whole list it has and shows why it couldn't be read again.
+    if (named.status === "rejected" && !more.length) l.short = String(named.reason?.message ?? named.reason)
+    return l
+  }
+  // onMaas is whether a chat goes to MaaS: for a model the desktop app's list
+  // named. The gateway's tiers, and anything else it lists, are asked there.
+  // One in neither list is left to MaaS, whose refusal says so.
+  const onMaas = async (cred, model) => {
+    if (!site.maas || isTier(model)) return false
+    const find = (ms) => ms.find((m) => m.key === model)
+    try {
+      const m = find(await models(cred)) ?? find(rememberModels(cred, await readModels(cred)))
+      return m ? !!m.maas : true
+    } catch {
+      return true
+    }
+  }
+  const readListing = async (cred) => {
     // a Lingma 1.0 domain's listing names keys its chat refuses: the IDE's own
     if (cred.lingma) return LINGMA_MODELS.map(lingmaModel)
     const s = siteOf(site, cred)
@@ -5058,6 +5095,82 @@ const makePlugin = (site) => async (input) => {
       message: String(e?.message ?? e).replace(new RegExp(`^${site.name}: `), ""),
       signIn: e?.expired ? "expired" : undefined,
     })
+
+  const sessions = new Map()
+  const minting = new Map()
+  const askDesktop = async (endpoint, chat, cred, named, signal, getAuth) => {
+    const account = accountKey(cred)
+    const key = JSON.stringify([account, named])
+    for (const [k, s] of sessions) if (s.until <= Date.now()) sessions.delete(k)
+    let session = sessions.get(key)
+    const id = named || session?.id || randomUUID()
+    let retried = false
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        signal?.throwIfAborted()
+        // Serialize only the mint. A cancelled caller never cancels another chat.
+        while (!session && minting.has(key)) {
+          await minting.get(key)
+          signal?.throwIfAborted()
+          session = sessions.get(key)
+        }
+        if (!session) {
+          let release
+          minting.set(key, new Promise(resolve => { release = resolve }))
+          try {
+            const mint = () => fetch(site.api + "/api/desktop-sessions", {
+              method: "POST", redirect: "error",
+              headers: { ...qwenworkClientHeaders(), Authorization: `Bearer ${cred.access}`, "Content-Type": "application/json" },
+              body: JSON.stringify({ session_id: id }),
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+            })
+            let res = await mint()
+            if (res.status === 401 && !retried) {
+              retried = true
+              const next = await relogin(getAuth, cred.access)
+              if (!next || accountKey(next) !== account) return desktopFailure(res)
+              await res.body?.cancel()
+              cred = next
+              res = await mint()
+            }
+            if (!res.ok) return desktopFailure(res)
+            const data = await res.json().catch(() => null)
+            if (!data?.base_url) throw Error("invalid desktop session")
+            const base = new URL(data.base_url)
+            const ttl = Number(data.ttl_ms ?? 600000)
+            if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
+                !data.access_token || !data.session_id || !Number.isFinite(ttl) || ttl <= 0) throw Error("invalid desktop session")
+            session = { id, token: data.access_token, sessionId: data.session_id, base: base.href.replace(/\/+$/, ""), until: Date.now() + ttl / 2 }
+            sessions.set(key, session)
+          } finally { minting.delete(key); release() }
+        }
+        const res = await fetch(`${session.base}/v1/${endpoint}`, {
+          method: "POST", redirect: "error", signal,
+          headers: {
+            Authorization: `Bearer ${session.token}`, "Content-Type": "application/json",
+            Accept: chat.stream ? "text/event-stream" : "application/json",
+            "User-Agent": "ai-sdk/provider-utils/4.0.33 runtime/node.js/v22.14.0",
+            "x-session-id": session.sessionId,
+            ...(endpoint === "messages" && { "anthropic-version": "2023-06-01" }),
+          },
+          body: JSON.stringify(chat),
+        })
+        if (res.status === 401) {
+          if (sessions.get(key) === session) sessions.delete(key)
+          session = undefined
+          if (!attempt) { await res.body?.cancel(); continue }
+        }
+        if (!res.ok) return desktopFailure(res)
+        if (!res.headers.get("content-type")?.includes("text/event-stream")) {
+          try { await res.clone().json() } catch { return errorResponse({ status: 502, message: "MaaS returned invalid JSON" }) }
+        }
+        return signed(res, renewed(cred))
+      }
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason
+      return signedInError(e)
+    }
+  }
 
   // ask is the answer to a chat completion on the live account cred.
   // asked is what ask asked with: the account it ended on, which a refused
@@ -5480,7 +5593,8 @@ const makePlugin = (site) => async (input) => {
           async fetch(input, init = {}) {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
             if (campaignPage(site, url) || campaignPage(base, url)) return campaign(getAuth, input, url, init)
-            if (!/\/chat\/completions$/.test(new URL(url).pathname))
+            const endpoint = new URL(url).pathname.match(/\/(chat\/completions|messages)$/)?.[1]
+            if (!endpoint || (!site.maas && endpoint !== "chat/completions"))
               return errorResponse({ status: 404, message: "only chat completions are served" })
             let chat
             try {
@@ -5488,8 +5602,6 @@ const makePlugin = (site) => async (input) => {
             } catch {
               return errorResponse({ status: 400, message: "a request that isn't JSON" })
             }
-            // a json_schema answer asked as Qoder's client asks it (plugins#1854)
-            chat = formatted(chat)
             let cred
             try {
               cred = await fresh(getAuth)
@@ -5500,6 +5612,10 @@ const makePlugin = (site) => async (input) => {
             new Headers(init.headers ?? {}).forEach((v, k) => h.set(k, v))
             const asked = {}
             const named = h.get(SESSION)?.trim().slice(0, 128) ?? ""
+            if (endpoint === "messages" || (await onMaas(cred, chat?.model)))
+              return askDesktop(endpoint, chat, cred, named, init.signal ?? input?.signal, getAuth)
+            // a json_schema answer asked as Qoder's client asks it (plugins#1854)
+            chat = formatted(chat)
             const res = cred.lingma ? await askLingma(chat, cred, init, named, getAuth, asked) : await ask(chat, cred, init, named, h.get(FALLBACK) === "1", getAuth, asked)
             return signed(res, renewed(cred) || (asked.cred !== cred && renewed(asked.cred)))
           },
@@ -5637,20 +5753,26 @@ const makePlugin = (site) => async (input) => {
             }
           }
           rememberModels(cred, ms)
+          fellBack = !!ms.short
         } catch (e) {
           if (e?.expired) throw Object.assign(new Error(e.message), { signIn: "expired" })
           // Keep this sign-in's last good catalog through an outage. The
           // personal defaults may share labels but none of its keys.
-          ms = site.enterpriseModels && listings.get(listingKey(cred))
+          ms = (site.enterpriseModels || site.maas) && listings.get(listingKey(cred))
           if (!ms) return provider.models
           fellBack = true
         }
         if (!ms.length && !emptyIsOwn(cred)) return provider.models
         const s = siteOf(site, cred)
         const out = Object.fromEntries(
-          ms.map((m) => [m.key, runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })]),
+          ms.map((m) => {
+            const model = runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })
+            if (m.maas && m.config.format === "anthropic/messages") model.api.npm = "@ai-sdk/anthropic"
+            return [m.key, model]
+          }),
         )
         if (fellBack) out[Symbol.for("magpie.fellBack")] = true
+        if (ms.short) out[Symbol.for("magpie.fellBackWhy")] = ms.short
         return out
       },
     },
@@ -5661,6 +5783,38 @@ export const QoderAuthPlugin = makePlugin(SITES.qoder)
 export const QoderCNAuthPlugin = makePlugin(SITES["qoder-cn"])
 export const QoderTeamAuthPlugin = makePlugin(SITES["qoder-team"])
 export const QwenWorkAuthPlugin = makePlugin(SITES.qwenwork)
+
+// The named models QwenWork's international desktop app lists, each with the
+// protocol MaaS serves it in.
+async function desktopModels(site, cred) {
+  const res = await fetch(site.api + "/api/desktop/chat-modes", {
+    headers: { ...qwenworkClientHeaders(), Authorization: `Bearer ${cred.access}` },
+    signal: AbortSignal.timeout(15_000), redirect: "error",
+  })
+  if (!res.ok) throw new Error(`${site.name} models: HTTP ${res.status}`)
+  const data = await res.json()
+  if (data.schema_version !== 2 || !Array.isArray(data.catalog)) throw new Error(`${site.name}: invalid chat-modes catalog`)
+  const models = new Map()
+  for (const m of data.catalog) {
+    if (!m?.key || m.enable === false || !["openai/chat-completions", "anthropic/messages"].includes(m.format)) continue
+    models.set(m.key, { ...modelInfo({ ...m, display_name: m.display_name || m.i18n?.display_name?.en }, site), maas: true })
+  }
+  return [...models.values()]
+}
+
+async function desktopFailure(res) {
+  const data = await res.json().catch(() => null)
+  const e = data?.error ?? data
+  const message = String(e?.message || (typeof e === "string" && e) || `MaaS HTTP ${res.status}`).slice(0, 400)
+  const code = e?.code ?? e?.type
+  if (code === "context_length_exceeded" || CONTEXT_LENGTH.test(message))
+    return errorResponse({ status: 400, code: "context_length_exceeded", message: `context length exceeded: ${message}` })
+  if (["insufficient_quota", "insufficient_balance", "credits_exhausted"].includes(code) || ALLOWANCE_USED.test(message))
+    return errorResponse({ status: 429, message: `usage limit reached: ${message}` })
+  if (res.status === 429) return errorResponse({ status: 429, message, retryAfter: Number(res.headers.get("retry-after")) })
+  return errorResponse({ status: res.status >= 400 ? res.status : 502, message })
+}
+
 export const QwenWorkIntlAuthPlugin = makePlugin(SITES["qwenwork-intl"])
 
 // enterpriseDomain reads what the user entered as their enterprise's

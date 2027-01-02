@@ -749,13 +749,13 @@ wallets of a real account are not yet carried through.
 
 ### Models
 
-The catalog is three **tiers**, and the site carries those and nothing else:
+The models come from two lists. The gateway's own is three **tiers**:
 `qwork-auto` (`Standard｜Qwen3.8-Flash`), `qwork-advanced` (`Pro`) and
 `qwork-ultimate` (`Flagship`). The gateway's `/algo/api/v2/model/list`
 fills only the `qwork` scene, and the public cloud's named ids (`flash`,
 `pro`, `qwen4-max`, `deepseek-flash`, `glm-5.3`, `kimi-k3.1-pro` and the
-rest) are `unknown or disabled model` there, so the site ships its own
-three rather than inheriting the public cloud's list.
+rest) are `unknown or disabled model` there, so before a sign-in the site
+ships its own three rather than the public cloud's list.
 
 All three carry `price_factor: 0`, and on this site that is not "free". The
 factor is the multiple of credits a request costs where 0 means the plan is
@@ -772,6 +772,23 @@ enumerated (each tier's `strategies` is null and no endpoint lists its
 candidates), and relayed answers have named models from more than one vendor
 behind these tiers. So do not read a tier's name as the base model it is
 serving at any given moment.
+
+The **named models** are the ones QwenWork's international desktop app
+shows, read from `GET /api/desktop/chat-modes` (schema version 2) for the
+signed-in account. Disabled entries and formats other than
+`openai/chat-completions` and `anthropic/messages` are skipped; of two entries
+with one key the later stands. A model in both lists is the gateway's. When
+one of the two lists can't be read, the models it listed last (the three
+tiers, if it never listed any) stay beside the other's.
+
+A tier is asked through `agent_chat_generation`, as before. That route refuses
+the named models with `403 Model is not available for this user`, so they go
+where the desktop app sends them: the plugin gets a short-lived session at
+`POST /api/desktop-sessions` with the sign-in token, keeps it for the chat's
+session, and sends the request as it came to `<base_url>/v1/chat/completions`
+or `<base_url>/v1/messages`, by the protocol the list gives the model. A 401
+there gets one new session; refused again, the answer is a 401 with
+`X-Magpie-Sign-In: kept`, which doesn't sign the account out.
 
 ## Daily check-in
 
